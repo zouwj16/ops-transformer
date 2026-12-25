@@ -1,0 +1,98 @@
+/**
+ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
+/*!
+ * \file fia_arch35_zero_output.h
+ * \brief
+ */
+#ifndef FIA_ARCH35_ZERO_OUTPUT_H
+#define FIA_ARCH35_ZERO_OUTPUT_H
+
+#include "kernel_tiling/kernel_tiling.h"
+#if ASC_DEVKIT_MAJOR >= 9
+#include "kernel_vec_intf.h"
+#include "kernel_cube_intf.h"
+#else
+#include "kernel_operator.h"
+#endif
+#include "lib/matmul_intf.h"
+#include "../../../common/op_kernel/arch35/flash_attention_score_tiling_regbase_arch35.h"
+
+using namespace AscendC;
+
+template <typename T>
+class FiaZeroOutput {
+public:
+    __aicore__ inline FiaZeroOutput(){};
+    __aicore__ inline void Init(__gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxLse,
+                                const optiling::FlashAttentionScoreSimplifiedTilingData *__restrict tiling);
+    __aicore__ inline void Process();
+    static constexpr bool POST_QUANT = !IsSameType<T, half>::value;
+
+protected:
+    const optiling::FlashAttentionScoreSimplifiedTilingData *__restrict tilingData;
+    GlobalTensor<half> attentionOutGm;
+    GlobalTensor<float> softmaxLseGm;
+};
+
+template <typename T>
+__aicore__ inline void FiaZeroOutput<T>::Init(
+    __gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxLse,
+    const optiling::FlashAttentionScoreSimplifiedTilingData *__restrict tiling)
+{
+    attentionOutGm.SetGlobalBuffer((__gm__ half *)attentionOut);
+    softmaxLseGm.SetGlobalBuffer((__gm__ float *)softmaxLse);
+    tilingData = tiling;
+}
+
+template <typename T>
+__aicore__ inline void FiaZeroOutput<T>::Process()
+{
+    if ASCEND_IS_AIV {
+        uint32_t tmpBlockIdx = GetBlockIdx();
+        auto &initParams = tilingData->initOutputParams;
+        int64_t totalOutputSize = initParams.totalOutputSize;
+        int64_t singleCoreSize = static_cast<int64_t>(initParams.singleCoreSize);
+
+        if (static_cast<int64_t>(tmpBlockIdx) * singleCoreSize < totalOutputSize) {
+            int64_t dstOffset = static_cast<int64_t>(tmpBlockIdx) * singleCoreSize;
+            int64_t tailSize = totalOutputSize - dstOffset;
+            int64_t singleInitOutputSize = tailSize < singleCoreSize ? tailSize : singleCoreSize;
+            if (singleInitOutputSize > 0) {
+                if constexpr (POST_QUANT) {
+                    InitOutput<half>(attentionOutGm[dstOffset / 2], singleInitOutputSize / 2, 0);
+                } else {
+                    InitOutput<half>(attentionOutGm[dstOffset], singleInitOutputSize, 0);
+                }
+            }
+        }
+
+        auto mte3ToV = GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>();
+        SetFlag<HardEvent::MTE3_V>(mte3ToV);
+        WaitFlag<HardEvent::MTE3_V>(mte3ToV);
+
+        int64_t coreNum = GetBlockNum() * GetTaskRation();
+        if (coreNum != 0 && static_cast<int64_t>(tmpBlockIdx) < coreNum) {
+            int64_t singleCoreLseSize = initParams.totalSoftMaxLseOutputSize / coreNum;
+            if (static_cast<int64_t>(tmpBlockIdx) == coreNum - 1) {
+                singleCoreLseSize += initParams.totalSoftMaxLseOutputSize % coreNum;
+            }
+            if (singleCoreLseSize > 0) {
+                InitOutput<float>(
+                    softmaxLseGm[static_cast<int64_t>(tmpBlockIdx) * (initParams.totalSoftMaxLseOutputSize / coreNum)],
+                    singleCoreLseSize, 3e+99); // 3e+99:set the value of invalid batch to inf
+            }
+        }
+
+        SetFlag<HardEvent::MTE3_V>(mte3ToV);
+        WaitFlag<HardEvent::MTE3_V>(mte3ToV);
+    }
+}
+#endif // FIA_ARCH35_ZERO_OUTPUT_H

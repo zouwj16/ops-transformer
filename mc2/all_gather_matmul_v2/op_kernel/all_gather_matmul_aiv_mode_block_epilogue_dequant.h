@@ -1,0 +1,344 @@
+/**
+ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
+/*!
+ * \file all_gather_matmul_aiv_mode_block_epilogue_dequant.h
+ * \brief
+ */
+
+#ifndef ALL_GATHER_MATMUL_AIV_MODE_BLOCK_EPILOGUE_DEQUANT_H
+#define ALL_GATHER_MATMUL_AIV_MODE_BLOCK_EPILOGUE_DEQUANT_H
+
+#include "../../common/op_kernel/mc2_matmul_aiv_mode_dequant_common.h"
+#include "../../3rd/template_linear_algebra/op_kernel/template_linear_algebra/epilogue/tla_epilogue_dispatch_policy.hpp"
+#include "../../3rd/template_linear_algebra/op_kernel/template_linear_algebra/epilogue/tile/tla_epilogue_copy_gm_to_ub.hpp"
+
+namespace Catlass::Epilogue::Block {
+
+template <class ArchTag_, class CType_, class ScaleType_, class PerTokenScaleType_, class DType_,
+          class TileRowBroadcastMul_, class TileBroadcastOneBlk_, class TileOneBlkColumnBroadcastMul_, class TileCopy_,
+          class EpilogueTileSwizzle_>
+class BlockEpilogue<ArchTag_, CType_, ScaleType_, PerTokenScaleType_, DType_, TileRowBroadcastMul_,
+                    TileBroadcastOneBlk_, TileOneBlkColumnBroadcastMul_, TileCopy_, EpilogueTileSwizzle_> {
+public:
+    static constexpr uint32_t UB_STAGES = 2;
+
+    using ArchTag = ArchTag_;
+    using DequantDataInfo = Mc2MatmulAivDequant::DataInfo<CType_, ScaleType_, PerTokenScaleType_, DType_>;
+    using ElementC = typename DequantDataInfo::ElementC;
+    using LayoutC = typename DequantDataInfo::LayoutC;
+    using ElementScale = typename DequantDataInfo::ElementScale;
+    using LayoutScale = typename DequantDataInfo::LayoutScale;
+    using ElementPerTokenScale = typename DequantDataInfo::ElementPerTokenScale;
+    using LayoutPerTokenScale = typename DequantDataInfo::LayoutPerTokenScale;
+    using ElementD = typename DequantDataInfo::ElementD;
+    using LayoutD = typename DequantDataInfo::LayoutD;
+
+    // Check data infos
+    static_assert(DequantDataInfo::IS_ELEMENT_TYPE_VALID,
+                  "The element type template parameters of BlockEpilogue are wrong");
+    static_assert(DequantDataInfo::IS_LAYOUT_VALID, "The layout template parameters of BlockEpilogue are wrong");
+
+    // Tile compute ops
+    using TileRowBroadcastMul = TileRowBroadcastMul_;
+    using TileBroadcastOneBlk = TileBroadcastOneBlk_;
+    using TileOneBlkColumnBroadcastMul = TileOneBlkColumnBroadcastMul_;
+
+    // Tile copy
+    using CopyGmToUbC = typename TileCopy_::CopyGmToUbC;
+    using CopyGmToUbScale = typename TileCopy_::CopyGmToUbX;
+    using CopyGmToUbPerTokenScale = typename TileCopy_::CopyGmToUbY;
+    using CopyUbToGmD = typename TileCopy_::CopyUbToGmD;
+    using CopyGmToUbD = Epilogue::Tile::CopyGm2Ub<ArchTag, Gemm::GemmType<ElementD, layout::RowMajor>>;
+
+    using EpilogueTileSwizzle = EpilogueTileSwizzle_;
+
+    using TileShape = typename TileRowBroadcastMul::TileShape;
+
+    static_assert(TileShape::ROW == TileBroadcastOneBlk::COMPUTE_LENGTH &&
+                      std::is_same_v<TileShape, typename TileOneBlkColumnBroadcastMul::TileShape>,
+                  "TileShape must be consistent for all tile compute ops");
+
+    static_assert((UB_STAGES * (TileShape::COUNT * sizeof(ElementC) + TileShape::COLUMN * sizeof(ElementScale) +
+                                TileShape::ROW * sizeof(ElementPerTokenScale) + TileShape::COUNT * sizeof(ElementD)) +
+                   (TileShape::COUNT + TileShape::COUNT) * sizeof(float) + TileShape::ROW * BYTE_PER_BLK) <=
+                      ArchTag::UB_SIZE,
+                  "TileShape is too large to fit in UB");
+
+    CATLASS_DEVICE
+    BlockEpilogue(Arch::Resource<ArchTag> const &resource)
+    {
+        Mc2MatmulAivDequant::UbTensorAllocator<Arch::Resource<ArchTag>> ubAllocator(resource);
+        Mc2MatmulAivDequant::EventIdAllocator eventAllocator;
+        for (uint32_t i = 0; i < UB_STAGES; ++i) {
+            ubCList[i] = ubAllocator.template Allocate<ElementC>(TileShape::COUNT);
+            ubScaleList[i] = ubAllocator.template Allocate<ElementScale>(TileShape::COLUMN);
+            ubPerTokenScaleList[i] = ubAllocator.template Allocate<ElementPerTokenScale>(TileShape::ROW);
+            ubDList[i] = ubAllocator.template Allocate<ElementD>(TileShape::COUNT);
+
+            eventUbCVMTE2List[i] = eventAllocator.NextVMte2();
+            eventUbScaleVMTE2List[i] = eventAllocator.NextVMte2();
+            eventUbCMTE2VList[i] = eventAllocator.NextMte2V();
+            eventUbScaleMTE2VList[i] = eventAllocator.NextMte2V();
+            eventUbPerTokenScaleMTE2VList[i] = eventAllocator.NextMte2V();
+            eventUbDMTE3VList[i] = eventAllocator.NextMte3V();
+            eventUbDVMTE3List[i] = eventAllocator.NextVMte3();
+        }
+        ubCFp32 = ubAllocator.template Allocate<float>(TileShape::COUNT);
+        ubMul = ubAllocator.template Allocate<float>(TileShape::COUNT);
+        ubPerTokenScaleBrcb = ubAllocator.template AllocateBytes<float>(TileShape::ROW * BYTE_PER_BLK);
+        ubPerTokenMul = ubMul;
+    }
+
+    CATLASS_DEVICE
+    void WaitFlag()
+    {
+        for (uint32_t i = 0; i < UB_STAGES; ++i) {
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[i]);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbScaleVMTE2List[i]);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(eventUbDMTE3VList[i]);
+        }
+    }
+
+    CATLASS_DEVICE
+    void InitFlag()
+    {
+        for (uint32_t i = 0; i < UB_STAGES; ++i) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[i]);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbScaleVMTE2List[i]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(eventUbDMTE3VList[i]);
+        }
+    }
+
+    // perChannel、perToken
+    CATLASS_DEVICE
+    void operator()(__gm__ ElementScale *ptrScale, LayoutScale layoutScale,
+                    __gm__ ElementPerTokenScale *ptrPerTokenScale, LayoutPerTokenScale layoutPerTokenScale,
+                    __gm__ ElementC *ptrC, LayoutC layoutC, __gm__ ElementD *ptrD, LayoutD layoutD,
+                    GemmCoord problemShape, bool isInt4Type = false)
+    {
+        gmScale.SetGlobalBuffer(ptrScale);
+        gmPerTokenScale.SetGlobalBuffer(ptrPerTokenScale);
+        gmC.SetGlobalBuffer(ptrC);
+        gmD.SetGlobalBuffer(ptrD);
+
+        DequantTileLoop<true, true, false>(problemShape.GetCoordMN(), layoutC, layoutScale, layoutPerTokenScale,
+                                           layoutD, isInt4Type);
+    }
+
+    // perChannel
+    CATLASS_DEVICE
+    void operator()(__gm__ ElementScale *ptrScale, LayoutScale layoutScale, __gm__ ElementC *ptrC, LayoutC layoutC,
+                    __gm__ ElementD *ptrD, LayoutD layoutD, GemmCoord problemShape, bool isInt4Type = false)
+    {
+        gmScale.SetGlobalBuffer(ptrScale);
+        gmC.SetGlobalBuffer(ptrC);
+        gmD.SetGlobalBuffer(ptrD);
+
+        DequantTileLoop<true, false, false>(problemShape.GetCoordMN(), layoutC, layoutScale, LayoutPerTokenScale{},
+                                            layoutD, isInt4Type);
+    }
+
+    // perToken
+    CATLASS_DEVICE
+    void operator()(__gm__ ElementPerTokenScale *ptrPerTokenScale, LayoutPerTokenScale layoutPerTokenScale,
+                    __gm__ ElementD *ptrD, LayoutD layoutD, GemmCoord problemShape, bool isInt4Type = false)
+    {
+        gmPerTokenScale.SetGlobalBuffer(ptrPerTokenScale);
+        gmD.SetGlobalBuffer(ptrD);
+
+        DequantTileLoop<false, true, true>(problemShape.GetCoordMN(), LayoutC{}, LayoutScale{}, layoutPerTokenScale,
+                                           layoutD, isInt4Type);
+    }
+
+private:
+    template <bool EnableScale, bool EnablePerToken, bool DAsInput>
+    CATLASS_DEVICE void ComputeDequantTile()
+    {
+        auto &ubD = ubDList[ubListId];
+        auto &ubC = ubCList[ubListId];
+        auto &ubScale = ubScaleList[ubListId];
+        auto &ubPerTokenScale = ubPerTokenScaleList[ubListId];
+        // 在UB上把主输入 cast到FP32
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(eventUbCMTE2VList[ubListId]);
+        if constexpr (DAsInput) {
+            AscendC::Cast(ubCFp32, ubD, AscendC::RoundMode::CAST_NONE, TileShape::COUNT);
+        } else {
+            AscendC::Cast(ubCFp32, ubC, AscendC::RoundMode::CAST_RINT, TileShape::COUNT);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[ubListId]);
+
+        if constexpr (EnableScale) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(eventUbScaleMTE2VList[ubListId]);
+        }
+        if constexpr (EnablePerToken) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(eventUbPerTokenScaleMTE2VList[ubListId]);
+        }
+
+        // 在UB上做广播乘法
+        AscendC::PipeBarrier<PIPE_V>();
+        if constexpr (EnableScale) {
+            tileRowBroadcastMul(ubMul, ubCFp32, ubScale);
+        }
+        if constexpr (EnablePerToken) {
+            tileBroadcastOneBlk(ubPerTokenScaleBrcb, ubPerTokenScale);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        if constexpr (EnablePerToken) {
+            if constexpr (EnableScale) {
+                tileOneBlkColumnBroadcastMul(ubPerTokenMul, ubMul, ubPerTokenScaleBrcb);
+            } else {
+                tileOneBlkColumnBroadcastMul(ubPerTokenMul, ubCFp32, ubPerTokenScaleBrcb);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+
+        // Both scale buffers in this stage are no longer read by V and may be reused by MTE2.
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbScaleVMTE2List[ubListId]);
+
+        // 将乘法结果从UB cast到D
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(eventUbDMTE3VList[ubListId]);
+        if constexpr (EnablePerToken) {
+            AscendC::Cast(ubD, ubPerTokenMul, AscendC::RoundMode::CAST_RINT, TileShape::COUNT);
+        } else {
+            AscendC::Cast(ubD, ubMul, AscendC::RoundMode::CAST_RINT, TileShape::COUNT);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(eventUbDVMTE3List[ubListId]);
+    }
+
+    // 统一的反量化 tile 循环：EnableScale 控制是否读取 perChannel scale，
+    // EnablePerToken 控制是否读取 perToken scale，DAsInput 控制主输入是 D（而非 C）
+    template <bool EnableScale, bool EnablePerToken, bool DAsInput>
+    CATLASS_DEVICE void DequantTileLoop(MatrixCoord actualBlockShape, LayoutC layoutC, LayoutScale layoutScale,
+                                        LayoutPerTokenScale layoutPerTokenScale, LayoutD layoutD, bool isInt4Type)
+    {
+        static_assert((EnableScale && !DAsInput) || (!EnableScale && EnablePerToken && DAsInput),
+                      "Unsupported dequantization mode");
+        auto ubTileStride = MakeCoord(static_cast<int64_t>(TileShape::COLUMN), 1L);
+        auto tileShape = TileShape::ToCoord();
+        EpilogueTileSwizzle epilogueTileSwizzle(actualBlockShape, tileShape);
+        uint32_t tileLoops = epilogueTileSwizzle.GetLoops();
+        uint32_t subblockIdx = AscendC::GetSubBlockIdx();
+        uint32_t subblockNum = AscendC::GetSubBlockNum();
+
+        // 当 isInt4Type 为 true 时，只有 subblockIdx == 1 的核参与计算，处理所有循环
+        uint32_t loopStart = isInt4Type ? 0 : subblockIdx;
+        uint32_t loopStride = isInt4Type ? 1 : subblockNum;
+
+        InitFlag();
+        for (uint32_t loopIdx = loopStart; loopIdx < tileLoops; loopIdx += loopStride) {
+            auto tileCoord = epilogueTileSwizzle.GetTileCoord(loopIdx);
+            auto actualTileShape = epilogueTileSwizzle.GetActualTileShape(tileCoord);
+            auto tileOffset = tileCoord * tileShape;
+
+            auto &ubD = ubDList[ubListId];
+            auto &ubC = ubCList[ubListId];
+            auto &ubScale = ubScaleList[ubListId];
+            auto &ubPerTokenScale = ubPerTokenScaleList[ubListId];
+            auto gmTileD = gmD[layoutD.GetOffset(tileOffset)];
+            auto layoutGmTileD = layoutD.GetTileLayout(actualTileShape);
+            LayoutD layoutUbD{actualTileShape, ubTileStride};
+
+            // 把主输入（DAsInput 时为 D，否则为 C）从GM拷贝到UB
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[ubListId]);
+            if constexpr (DAsInput) {
+                copyGmToUbD(ubD, gmTileD, layoutUbD, layoutGmTileD);
+            } else {
+                LayoutC layoutUbC{actualTileShape, ubTileStride};
+                auto gmTileC = gmC[layoutC.GetOffset(tileOffset)];
+                auto layoutGmTileC = layoutC.GetTileLayout(actualTileShape);
+                copyGmToUbC(ubC, gmTileC, layoutUbC, layoutGmTileC);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(eventUbCMTE2VList[ubListId]);
+
+            // Wait before overwriting either the per-channel or per-token scale buffer.
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbScaleVMTE2List[ubListId]);
+
+            if constexpr (EnableScale) {
+                auto scaleTileOffset = tileOffset.template GetCoordByAxis<1>();
+                auto scaleTileShape = actualTileShape.template GetCoordByAxis<1>();
+
+                auto gmTileScale = gmScale[layoutScale.GetOffset(scaleTileOffset)];
+                auto layoutGmTileScale = layoutScale.GetTileLayout(scaleTileShape);
+
+                auto layoutUbScale = LayoutScale::template MakeLayoutInUb<ElementScale>(scaleTileShape);
+
+                // 把 scale 从GM拷贝到UB
+                copyGmToUbScale(ubScale, gmTileScale, layoutUbScale, layoutGmTileScale);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(eventUbScaleMTE2VList[ubListId]);
+            }
+
+            if constexpr (EnablePerToken) {
+                auto perTokenScaleTileOffset = tileOffset.template GetCoordByAxis<0>();
+                auto perTokenScaleTileShape = actualTileShape.template GetCoordByAxis<0>();
+
+                auto gmTilePerTokenScale = gmPerTokenScale[layoutPerTokenScale.GetOffset(perTokenScaleTileOffset)];
+                auto layoutGmTilePerTokenScale = layoutPerTokenScale.GetTileLayout(perTokenScaleTileShape);
+
+                auto layoutUbPerTokenScale =
+                    LayoutScale::template MakeLayoutInUb<ElementPerTokenScale>(perTokenScaleTileShape);
+
+                // 把 perTokenScale 从GM拷贝到UB
+                copyGmToUbPerTokenScale(ubPerTokenScale, gmTilePerTokenScale, layoutUbPerTokenScale,
+                                        layoutGmTilePerTokenScale);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(eventUbPerTokenScaleMTE2VList[ubListId]);
+            }
+
+            ComputeDequantTile<EnableScale, EnablePerToken, DAsInput>();
+
+            // 把乘法结果从UB拷贝到GM
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(eventUbDVMTE3List[ubListId]);
+            copyUbToGmD(gmTileD, ubD, layoutGmTileD, layoutUbD);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(eventUbDMTE3VList[ubListId]);
+
+            ubListId = (ubListId + 1) % UB_STAGES;
+        }
+        WaitFlag();
+    }
+
+private:
+    AscendC::LocalTensor<ElementC> ubCList[UB_STAGES];
+    AscendC::LocalTensor<ElementScale> ubScaleList[UB_STAGES];
+    AscendC::LocalTensor<ElementPerTokenScale> ubPerTokenScaleList[UB_STAGES];
+    AscendC::LocalTensor<ElementD> ubDList[UB_STAGES];
+
+    int32_t eventUbCVMTE2List[UB_STAGES];
+    int32_t eventUbScaleVMTE2List[UB_STAGES];
+    int32_t eventUbCMTE2VList[UB_STAGES];
+    int32_t eventUbScaleMTE2VList[UB_STAGES];
+    int32_t eventUbPerTokenScaleMTE2VList[UB_STAGES];
+    int32_t eventUbDMTE3VList[UB_STAGES];
+    int32_t eventUbDVMTE3List[UB_STAGES];
+
+    uint32_t ubListId{0};
+
+    AscendC::LocalTensor<float> ubCFp32;
+    AscendC::LocalTensor<float> ubMul;
+    AscendC::LocalTensor<float> ubPerTokenScaleBrcb;
+    AscendC::LocalTensor<float> ubPerTokenMul;
+
+    TileRowBroadcastMul tileRowBroadcastMul;
+    TileBroadcastOneBlk tileBroadcastOneBlk;
+    TileOneBlkColumnBroadcastMul tileOneBlkColumnBroadcastMul;
+
+    CopyGmToUbC copyGmToUbC;
+    CopyGmToUbScale copyGmToUbScale;
+    CopyGmToUbPerTokenScale copyGmToUbPerTokenScale;
+    CopyUbToGmD copyUbToGmD;
+    CopyGmToUbD copyGmToUbD;
+
+    AscendC::GlobalTensor<ElementScale> gmScale;
+    AscendC::GlobalTensor<ElementPerTokenScale> gmPerTokenScale;
+    AscendC::GlobalTensor<ElementC> gmC;
+    AscendC::GlobalTensor<ElementD> gmD;
+};
+} // namespace Catlass::Epilogue::Block
+
+#endif // CATLASS_EPILOGUE_BLOCK_EPILOGUE_DEQUANT_HPP
